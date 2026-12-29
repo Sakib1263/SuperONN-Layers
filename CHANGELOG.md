@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.3 — Unreleased
+
+- PyTorch full offsets: every connection is now shifted once and followed by one
+  native grouped convolution. Before, the inputs were resampled again for every
+  kernel tap in a Python loop. Applies to all four cores.
+- PyTorch layers with `max_shift=0` and zero padding (Self-ONN) no longer sample;
+  they pad and convolve.
+- Sampling positions are kept once instead of once per example (`sample_nd` accepts
+  coordinates with a leading size of 1).
+- `conv_precision="autocast"` now also applies to full offsets, whose convolution
+  is native since this version. The default `"stable"` is unchanged.
+- Results, gradients, parameters, defaults and checkpoints are unchanged, except for
+  rounding. See [the measurements](docs/PERFORMANCE.md#pytorch-053-update).
+- TensorFlow is unchanged: its full path still loops over kernel taps.
+
 ## 0.5.2 — Unreleased
 
 - Extended native forward striding to TensorFlow 2D compact paths for ordinary,

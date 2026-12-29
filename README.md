@@ -6,7 +6,7 @@ offsets for PyTorch and TensorFlow/Keras.**
 Build signal and image models, encoders, decoders, generators, regressors, and
 discriminators using familiar layer interfaces. The library implements the
 [published Self-ONN/Super Neuron mechanisms](#research-and-citation) with explicit
-grouping, interpolation, boundary, precision, and checkpoint contracts. This checkout targets **0.5.2**
+grouping, interpolation, boundary, precision, and checkpoint contracts. This checkout targets **0.5.3**
 and is licensed under **MIT**.
 
 | Operation | PyTorch | TensorFlow/Keras |
@@ -85,13 +85,13 @@ training updates. See [CHANGELOG.md](CHANGELOG.md) for the full changes.
 
 ### Updating an existing checkout
 
-0.5.2 preserves 0.5.x coefficient/offset layouts, mathematical defaults and
+0.5.3 preserves 0.5.x coefficient/offset layouts, mathematical defaults and
 serialization names. Reconstruct compatible layers and load existing state;
 no weight conversion is required. After installation or source updates, restart
 Python/notebook workers and rebuild/reload models so old traced functions are
 not reused. Execution flags are chosen when reconstructing a layer.
 
-Development snapshots can share the `0.5.2` version string while containing
+Development snapshots can share the `0.5.3` version string while containing
 different execution fixes. A version comparison alone does not certify an
 unreleased snapshot. Install the updated source/package, restart workers and
 reconstruct models; record the eventual release commit for reproducibility.

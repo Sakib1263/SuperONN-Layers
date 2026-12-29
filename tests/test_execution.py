@@ -314,7 +314,7 @@ class TorchExecutionTests(unittest.TestCase):
         from .test_torch import make, assign
         # Each public test is independently selectable so a cold compilation
         # cannot consume the budget of a later core. Both implementations
-        # (full Horner and shared/native convolution) need real code generation.
+        # (offsets per connection and per input channel) need real code generation.
         for kind in ("full", "shared"):
             for remat in (False, True):
                 case = Case(rank, transposed, kind)

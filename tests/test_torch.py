@@ -113,6 +113,64 @@ class TorchCoreTests(unittest.TestCase):
             torch.testing.assert_close(torch.autograd.grad(compiled(x).sum(), x)[0],
                                        torch.autograd.grad(expected.sum(), x)[0])
 
+    def test_wide_kernels_match_the_reference_at_every_boundary(self):
+        # Wider than the padding and the offsets, so taps read across the edges.
+        for rank, transposed, boundary in ((1, False, "zeros"), (1, False, "border"), (1, False, "reflection"),
+                                           (1, False, "circular"), (2, False, "zeros"), (2, False, "reflection"),
+                                           (1, True, "zeros"), (2, True, "zeros")):
+            for kind in ("full", "grouped", "shared"):
+                with self.subTest(rank=rank, transpose=transposed, boundary=boundary, kind=kind):
+                    case = Case(rank, transposed, kind)
+                    case.boundary = boundary
+                    case.kernel = (5,) if rank == 1 else (3, 2)
+                    case.sizes = (11,) if rank == 1 else (5, 6)
+                    case.padding, case.limit, case.q = (3,) if rank == 1 else (2, 1), 2.6, 3
+                    arrays = case.data()
+                    arrays[2][...] = np.random.default_rng(4).uniform(-1.1, 1.1, arrays[2].shape)
+                    layer = make(case)
+                    assign(layer, arrays)
+                    x = torch.tensor(arrays[0], requires_grad=True)
+                    y = layer(x)
+                    np.testing.assert_allclose(y.detach().numpy(), forward(case, *arrays), rtol=2e-11, atol=2e-12)
+                    loss = (y * torch.tensor(target_for(case, arrays))).sum()
+                    grads = torch.autograd.grad(loss, (x, layer.weight, layer.raw_shifts))
+                    check_gradients(self, case, arrays, [g.numpy() for g in grads])
+
+    def test_every_connection_is_sampled_once(self):
+        from unittest.mock import patch
+        import superonn.layers as implementation
+        settings = dict(padding=4, output_chunk_size=2, recompute=False, dtype=torch.float64)
+        x = torch.randn(3, 2, 20, dtype=torch.float64)
+        for options, calls in ((dict(), 3), (dict(shift_sharing="shared"), 1), (dict(max_shift=0), 0)):
+            with self.subTest(options=options):
+                layer = sonn.SuperONN1d(2, 6, 9, **settings, **options)
+                with patch.object(implementation, "sample_nd", wraps=implementation.sample_nd) as sampler:
+                    layer(x)
+                self.assertEqual(sampler.call_count, calls)  # per chunk, not per kernel tap
+                for call in sampler.call_args_list:
+                    self.assertEqual(call.args[1].shape[0], 1)  # positions are not repeated per example
+
+    def test_zero_shift_limit_is_a_self_onn(self):
+        x = torch.randn(2, 4, 20, dtype=torch.float64, requires_grad=True)
+        for stride, dilation, padding, sharing in ((1, 1, 4, "full"), (2, 3, 1, "shared"), (1, 2, "same", "full"), (3, 1, "valid", "full")):
+            layer = sonn.SuperONN1d(4, 6, 4, stride=stride, dilation=dilation, padding=padding, groups=2, q=3,
+                                    max_shift=0, shift_sharing=sharing, initialization="all_orders", dtype=torch.float64)
+            expected = sum(torch.nn.functional.conv1d(x ** (p + 1), layer.weight[:, :, p], None, stride, padding, dilation, 2)
+                           for p in range(3)) + layer.bias[:, None]
+            torch.testing.assert_close(layer(x), expected)
+            for a, b in zip(torch.autograd.grad(layer(x).square().sum(), (x, layer.weight)),
+                            torch.autograd.grad(expected.square().sum(), (x, layer.weight))):
+                torch.testing.assert_close(a, b)
+
+    def test_shared_positions_equal_repeated_positions(self):
+        from superonn.functional import sample_nd
+        x = torch.randn(3, 2, 7, dtype=torch.float64)
+        coordinates = torch.linspace(-2.3, 8.4, 9, dtype=torch.float64).reshape(1, 1, 1, 9).expand(1, 2, 1, 9)
+        for mode in ("zeros", "replicate", "reflect", "circular"):
+            torch.testing.assert_close(sample_nd(x, coordinates, 1, mode), sample_nd(x, coordinates.expand(3, 2, 1, 9), 1, mode))
+        with self.assertRaises(ValueError):
+            sample_nd(x, coordinates.expand(2, 2, 1, 9), 1)
+
     def test_checkpoint_policy_and_rng(self):
         from unittest.mock import patch
         import superonn.layers as implementation

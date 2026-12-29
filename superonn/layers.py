@@ -6,7 +6,6 @@ shifts read larger input coordinates. Powers are evaluated AFTER sampling.
 """
 from __future__ import annotations
 
-import itertools
 import math
 from numbers import Integral, Real
 
@@ -50,7 +49,6 @@ class _SuperONN(nn.Module):
         if in_channels % groups or out_channels % groups:
             raise ValueError("Both in_channels and out_channels must be divisible by groups")
         self.kernel_size = _tuple(kernel_size, d, "kernel_size")
-        self._kernel_taps = tuple(itertools.product(*(range(k) for k in self.kernel_size)))
         self.stride = _tuple(stride, d, "stride")
         self.dilation = _tuple(dilation, d, "dilation")
         if isinstance(padding, str):
@@ -265,43 +263,31 @@ class _SuperONN(nn.Module):
                     ((k - 1) * d for k, d in zip(self.kernel_size, self.dilation))]
         return [(p, p) for p in self.padding]
 
-    def _full_chunk(self, x, weight, delta, indices, base):
-        d = self.spatial_rank
-        selected = x[:, indices]  # N, output chunk, connected inputs, *spatial
-        out_spatial = base.shape[1:]
-        lead = selected.shape[:3]
-        result = x.new_zeros(lead[0], lead[1], *out_spatial)
-        for tap in self._kernel_taps:
-            displacement = x.new_tensor([r * dil for r, dil in zip(tap, self.dilation)])
-            positions = base.reshape(1, 1, 1, d, *out_spatial) + (delta + displacement).reshape(1, lead[1], lead[2], d, *((1,) * d))
-            positions = positions.expand(*lead, d, *out_spatial)
-            sampled = sample_nd(selected, positions, d, self.padding_mode)
-            # Horner evaluation preserves the polynomial exactly while avoiding
-            # separately materializing each sampled power and contribution.
-            coefficient_shape = (1, lead[1], lead[2]) + (1,) * d
-            polynomial = weight[(slice(None), slice(None), self.orders - 1, *tap)].reshape(coefficient_shape)
-            for order in range(self.orders - 2, -1, -1):
-                coefficient = weight[(slice(None), slice(None), order, *tap)].reshape(coefficient_shape)
-                polynomial = polynomial * sampled + coefficient
-            if not self.include_constant:
-                polynomial = polynomial * sampled
-            result = result + polynomial.sum(2)
-        return result
+    def _sampled_conv(self, x, weight, delta, grid, conv_dtype=None, indices=None):
+        """Shift every connection once, take powers, then run one native convolution.
 
-    def _sampled_conv(self, x, weight, delta, grid, conv_dtype=None):
+        An offset is the same for all kernel taps of a connection, so one shifted
+        map serves the whole kernel. Without ``indices`` the offsets belong to the
+        input channels. With ``indices`` [output, connected input] every output has
+        its own shifted copies of its inputs and is one group of the convolution.
+        """
         d = self.spatial_rank
-        extent = grid.shape[1:]
-        coords = grid.reshape(1, 1, d, *extent) + delta.reshape(1, self.in_channels, d, *((1,) * d))
-        shifted = sample_nd(x, coords.expand(x.shape[0], self.in_channels, d, *extent), d, self.padding_mode)
-        packed = polynomial_pack(shifted, self.q, self.groups, self.include_constant)
+        groups = self.groups
+        if indices is not None:
+            x, groups = x[:, indices.flatten()], weight.shape[0]
+        if grid is not None:
+            # The coordinates are the same for every example: leading size 1.
+            coords = grid.unsqueeze(0).unsqueeze(0) + delta.reshape(1, x.shape[1], d, *((1,) * d))
+            x = sample_nd(x, coords, d, self.padding_mode)
+        packed = polynomial_pack(x, self.q, groups, self.include_constant)
         conv = F.conv1d if d == 1 else F.conv2d
         stride = (1,) * d if self.transposed else self.stride
         # Sampling and powers remain stable; only the native convolution may
-        # use the caller's AMP dtype. Full connection Horner paths stay stable.
+        # use the caller's AMP dtype.
         with torch.autocast(device_type=x.device.type, enabled=conv_dtype is not None,
                             dtype=conv_dtype):
-            return conv(packed, weight.reshape(self.out_channels, -1, *self.kernel_size), None,
-                        stride, 0, self.dilation, self.groups).to(x.dtype)
+            return conv(packed, weight.reshape(weight.shape[0], -1, *self.kernel_size), None,
+                        stride, 0, self.dilation, groups).to(x.dtype)
 
     def _forward_core(self, x, output_padding=None, conv_dtype=None):
         d = self.spatial_rank
@@ -327,21 +313,28 @@ class _SuperONN(nn.Module):
             steps = self.stride
         if min(sizes) < 1:
             raise ValueError("Kernel/padding configuration produces an empty output")
+        # Extend the source FIRST. Sampling an already cropped shifted map
+        # loses edge values which kernels with padding should still see.
+        extended = [(n - 1) * step + dil * (k - 1) + 1 for n, step, dil, k in zip(sizes, steps, self.dilation, self.kernel_size)]
+        checkpointed = self.recompute and self.training and torch.is_grad_enabled()
+
+        def run(*args):
+            if checkpointed:
+                return checkpoint(self._sampled_conv, *args, use_reentrant=False, preserve_rng_state=False)
+            return self._sampled_conv(*args)
+
+        if not any(self.max_shift) and self.padding_mode == "zeros":
+            # A Self-ONN: nothing to sample, the zero boundary is ordinary padding.
+            # Negative amounts crop, as transposed layers with padding need.
+            amounts = [(-origin, n + origin - size) for n, origin, size in zip(extended, origins, x.shape[-d:])]
+            return run(F.pad(x, [v for pair in reversed(amounts) for v in pair]), weight, None, None, conv_dtype)
+        axes = [torch.arange(n, device=x.device, dtype=x.dtype) + origin for n, origin in zip(extended, origins)]
+        grid = torch.stack(torch.meshgrid(*axes, indexing="ij"))
         if self.shift_sharing == "shared" or self.out_channels // self.groups == 1 or not any(self.max_shift):
-            # Extend the source FIRST. Sampling an already cropped shifted map
-            # loses edge values which kernels with padding should still see.
             # One output per original group makes full/shared mathematically
-            # identical, including depthwise layers, so use the native kernel.
+            # identical, including depthwise layers, so the inputs are shifted.
             delta = x.new_zeros(self.in_channels, d) if not any(self.max_shift) else delta.reshape(self.in_channels, d)
-            extended = [(n - 1) * step + dil * (k - 1) + 1 for n, step, dil, k in zip(sizes, steps, self.dilation, self.kernel_size)]
-            axes = [torch.arange(n, device=x.device, dtype=x.dtype) + origin for n, origin in zip(extended, origins)]
-            grid = torch.stack(torch.meshgrid(*axes, indexing="ij"))
-            if self.recompute and self.training and torch.is_grad_enabled():
-                return checkpoint(self._sampled_conv, x, weight, delta, grid, conv_dtype,
-                                  use_reentrant=False, preserve_rng_state=False)
-            return self._sampled_conv(x, weight, delta, grid, conv_dtype)
-        axes = [torch.arange(n, device=x.device, dtype=x.dtype) * s + origin for n, s, origin in zip(sizes, steps, origins)]
-        base = torch.stack(torch.meshgrid(*axes, indexing="ij"))
+            return run(x, weight, delta, grid, conv_dtype)
         outputs = []
         cin = self.in_channels // self.groups
         per_group = self.out_channels // self.groups
@@ -349,12 +342,7 @@ class _SuperONN(nn.Module):
             end = min(start + self.output_chunk_size, self.out_channels)
             groups = torch.arange(start, end, device=x.device) // per_group
             indices = groups[:, None] * cin + torch.arange(cin, device=x.device)[None, :]
-            offsets = delta[indices] if self.shift_sharing == "shared" else delta[start:end]
-            args = (x, weight[start:end], offsets, indices, base)
-            if self.recompute and self.training and torch.is_grad_enabled():
-                outputs.append(checkpoint(self._full_chunk, *args, use_reentrant=False, preserve_rng_state=False))
-            else:
-                outputs.append(self._full_chunk(*args))
+            outputs.append(run(x, weight[start:end], delta[start:end], grid, conv_dtype, indices))
         return torch.cat(outputs, dim=1)
 
     def forward(self, x, output_size=None):

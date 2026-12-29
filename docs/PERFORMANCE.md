@@ -83,8 +83,11 @@ not silently detach those dependencies or alter an application's trainer.
 
 ### PyTorch
 
-The existing native implementation retains bounded full-connection Horner
-evaluation and non-reentrant checkpointing. Checkpointing runs when
+An offset is the same for all kernel taps of a connection. Full offsets therefore
+shift each connection once, on the positions that the kernel will read, take the
+powers, and run one native convolution with one group per output. Shared offsets
+do the same per input channel. With `max_shift=0` and zero padding nothing is
+sampled. Checkpointing is non-reentrant and runs when
 `recompute=True`, the module is in training mode, and gradients are enabled.
 Eval mode uses ordinary autograd and still supports input gradients, including
 frozen parameters. This policy is intentionally different from TensorFlow.
@@ -93,8 +96,35 @@ The checkpointed operations do not draw random numbers; RNG preservation is
 disabled locally for those pure operations. Autocast behavior is handled by the
 non-reentrant checkpoint API and the operator's precision contexts. Connection
 indices and grids remain call-local, with no new persistent buffers/caches or
-device-move invalidation requirements. No PyTorch numerical rewrite was needed
-for this update. First use can include lazy framework/checkpoint imports.
+device-move invalidation requirements. First use can include lazy
+framework/checkpoint imports.
+
+Full offsets still cost about one shifted copy per connection, so they stay much
+slower than shared offsets. A larger `output_chunk_size` (such as 32) is faster
+and needs more memory.
+
+### PyTorch 0.5.3 update
+
+One forward and backward pass of `SuperONN1d` with 32 inputs and outputs per
+group, kernel 9, `q=3`, 64 examples of 700 points, default settings, FP32,
+PyTorch 2.6.0+cu126 on a laptop RTX 3080 Ti. Both versions ran in turn in one
+process; the table gives medians. Other programs used the GPU too, and single
+passes varied by a factor of about 2.
+
+| Layer | 0.5.2 | 0.5.3 | Peak memory |
+|---|---|---|---|
+| Self-ONN (`max_shift=0`), 21 groups | 208 ms | 93 ms | 2.18 → 1.19 GB |
+| shared offsets, 21 groups | 258 ms | 147 ms | 2.55 → 1.44 GB |
+| full offsets, 1 group | 2,235 ms | 196 ms | 3.05 → 0.30 GB |
+
+With full offsets and 21 groups, a pass took about 48 s before and 3.2 s now
+(separate runs).
+
+Checks: outputs and all gradients of 500 random configurations of the four cores
+equal those of 0.5.2 within `5e-15` (FP64) and `2.1e-6` (FP32), relative to the
+largest value. The maintained tests compare wide kernels with the independent
+oracle at every boundary, and count that each connection is sampled once per chunk.
+The CUDA/AMP check and all 16 CPU Inductor configurations pass on PyTorch 2.6.0.
 
 `torch.compile(..., backend="eager", fullgraph=True)` checks Dynamo capture;
 it does not establish that Inductor compiled native kernels successfully.

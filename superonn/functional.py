@@ -6,12 +6,16 @@ import torch
 
 
 def sample_nd(x, coordinates, ndim, mode="zeros"):
-    """Linear sampling; reflection is about integer centers, as in torch pad."""
+    """Linear sampling; reflection is about integer centers, as in torch pad.
+
+    ``coordinates`` is [*lead, ndim, *output]. Its first size may be 1 when all
+    examples use the same positions; the positions are then kept only once.
+    """
     lead = x.shape[:-ndim]
     spatial = x.shape[-ndim:]
     axis = len(lead)
     output = coordinates.shape[axis + 1:]
-    if coordinates.shape[:axis] != lead or coordinates.shape[axis] != ndim:
+    if coordinates.shape[:axis] not in (lead, (1, *lead[1:])) or coordinates.shape[axis] != ndim:
         raise ValueError("Sampling coordinates do not match input leading dimensions")
     coords = list(coordinates.unbind(axis))
     if mode == "replicate":
@@ -49,7 +53,8 @@ def sample_nd(x, coordinates, ndim, mode="zeros"):
             elif mode == "zeros":
                 valid = valid & (cell >= 0) & (cell < size)
             index = index + cell.clamp(0, size - 1) * step
-        values = flat.gather(-1, index.reshape(*lead, math.prod(output))).reshape(*lead, *output)
+        index = index.reshape(*index.shape[:axis], math.prod(output)).expand(*lead, -1)
+        values = flat.gather(-1, index).reshape(*lead, *output)
         result = result + values * coefficient * valid.to(x.dtype)
     return result
 
